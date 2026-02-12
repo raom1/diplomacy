@@ -635,6 +635,16 @@ class MoveResolver:
 				territories_df.loc[territories_df['country']==r[0], 'sc_control'] = r[2]
 		calc_time_diff(begin, 'update_territories_df')
 		return old_territories_df, territories_df
+	
+	def determine_allies(self):
+		"""
+		run model for each potential ally
+		multiple layes: owner, all opponents, specific opponent, was ally last turn, stabbed last turn
+		output one neuron (yes or no ally)
+
+		
+
+		"""
 
 		# DEPRICATED?
 	def cut_support(self, df):

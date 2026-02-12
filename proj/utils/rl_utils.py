@@ -225,4 +225,13 @@ def make_model_input_arrays(owner, units_df, territories_df, move=False, unit=No
         calc_time_diff(begin, 'make_model_input_arrays')
         return build_disband_choices, combined_array, unit_type_array
 
-
+def make_allies_model_input_arrays(owner, units_df, territories_df):
+    possible_allies = [u for u in units_df["owner"].unique().tolist() if u != owner]
+    out_sub = territories_df['country'].to_frame().merge(units_df, how = 'left', left_on = 'country', right_on = 'location')[['country', 'owner', 'type', 'unit_id']].fillna('unoccupied')
+    self_array = (out_sub['owner']==owner).astype(int).tolist()
+    enemies_array = (~(out_sub['owner'].isin([owner, 'unoccupied']))).astype(int).tolist()
+    open_array = (out_sub['owner']=='unoccupied').astype(int).tolist()
+    combined_array = [1 if a == 1 else 0 if o == 1 else -1 if e == 1 else 1 for a, e, o in zip(self_array, enemies_array, open_array)]
+    unit_type_array = [1 if t == 'army' else -1 if t == 'fleet' else 0 for t in (out_sub['type']).tolist()]
+    possible_allies_arrays = [(out_sub['owner']==a).astype(int).tolist() for a in possible_allies]
+    return combined_array, unit_type_array, possible_allies_arrays, possible_allies

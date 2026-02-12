@@ -17,7 +17,7 @@ import torch
 from torch import nn, optim
 
 from utils.aux_funcs import calc_time_diff
-from utils.rl_utils import make_model_input_arrays
+from utils.rl_utils import make_model_input_arrays, make_allies_model_input_arrays
 
 
 def test_policy(target_territories_list, unit, owner, model, units_df, territories_df, loss_fn):
@@ -173,4 +173,49 @@ def test_naive_build_policy(num_builds, owner, model, units_df, build_loss_fn, t
         calc_time_diff(begin, 'test_naive_build_policy')
         return (random.choice(units_sub), 'army'), [1/territories_df.shape[0]]*territories_df.shape[0], [[]] #disbands
 
+def allies_policy(target_territories_list, unit, owner, model, units_df, territories_df, loss_fn):
+    begin = time()
+    combined_array, unit_type_array, possible_allies_arrays, possible_allies = make_allies_model_input_arrays(owner, units_df, territories_df)
+    possible_allies_probs = []
+    for ally_array in possible_allies_array:
+        if units_df[units_df['location']==unit]['metadata'].tolist()[0]["is_active"]:
+            out_prob = model(torch.tensor(torch.tensor(np.array([combined_array, unit_type_array, ally_array])[np.newaxis]).float(), requires_grad=True))
+        else:
+            out_probs_shape = list(model.parameters())[-1].shape[0]
+            out_prob = torch.tensor([[1/out_probs_shape]*out_probs_shape])
+        possible_allies_probs.append(out_prob[0][0])
 
+    ally = possible_allies[possible_allies_probs.index(possible_allies_probs.max())]
+
+    for a, prob in possible_allies, possible_allies_probs:
+        y_target = torch.zeros(1, 1)
+        y_target[0,0] = ally == a
+        if is_active:
+            loss = loss_fn(prob, y_target)
+            loss.backward()
+            grads = [param.grad for param in model.parameters()]
+        else:
+            grads = [[]]
+    
+    rand_prob = torch.rand(1)
+    y_target[0,0] = int(out_probs[0] > rand_prob)
+    if is_active:
+        loss = loss_fn(out_prob, y_target)
+        loss.backward()
+        grads = [param.grad for param in model.parameters()]
+    else:
+        grads = [[]]
+    # Its possible to have multiple allies, but most likely not on multiple battlefronts. Need to define way to subdivide battlefield. Perhaps group units that can interact (not necessarily strictly adjacent). Need to think about convoys
+    
+    # Rewards will be complicated, need to consider success of choosing to ally AND choosing NOT to ally with someone. You can get stabbed and stab
+    # If you chose to ally with someone, did they engage in the coordinated maneuver, did they stab you, how bad was it
+    # if you chose NOT to ally with somone, did they submit moves that expected your cooperation, did you stab them, how bad was it
+
+    # Need to keep track of previous moves to some extent. Have you allied with a country in the past, did they stab you, did you stab them?
+    # ^^ How do this in efficient way?
+
+    # Because running model for each other country, should calc grads and assign rewards for all
+
+    target_territory = target_territories_list[action[0].numpy()[0]]
+    calc_time_diff(begin, 'test_policy')
+    return target_territory, out_probs, grads
