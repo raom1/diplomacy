@@ -1,4 +1,4 @@
-import pandas as pd
+import polars as pl
 from collections import Counter
 from itertools import combinations
 import numpy as np
@@ -89,60 +89,80 @@ class RewardsCalculator:
 
     def calc_order_reward(self, units_df, territories_df, owner, target, old_territories_df, allies, resolved_orders):
         begin = time()
-        target_control_reward = (territories_df[(territories_df['country']==target)&(territories_df['controlled_by']==owner)].shape[0] - old_territories_df[(old_territories_df['country']==target)&(old_territories_df['controlled_by']==owner)].shape[0])*2+1
-        #2 and 1 are just arbitrary numbers here, can modify
-
-        allied = units_df.loc[units_df['owner'].isin(allies[owner]), 'location'].values
-        non_allied = units_df.loc[~units_df['owner'].isin(allies[owner]), 'location'].values
+        target_control_reward = (
+            territories_df.filter(
+                (pl.col('country') == target) & (pl.col('controlled_by') == owner)
+            ).collect().height - 
+            old_territories_df.filter(
+                (pl.col('country') == target) & (pl.col('controlled_by') == owner)
+            ).collect().height
+        ) * 2 + 1
+        
+        allied = units_df.filter(
+            pl.col('owner').is_in(allies[owner])
+        ).select('location').collect().to_series().to_numpy()
+        
+        non_allied = units_df.filter(
+            ~pl.col('owner').is_in(allies[owner])
+        ).select('location').collect().to_series().to_numpy()
+        
         allied_mean_dist = np.mean([nx.shortest_path_length(self.G, target, r) for r in allied])
         non_allied_mean_dist = np.mean([nx.shortest_path_length(self.G, target, r) for r in non_allied])
         mean_dist_ratio_reward = non_allied_mean_dist/allied_mean_dist
 
-        lost_territories = units_df.loc[(units_df['location'].isin(old_territories_df.loc[old_territories_df['controlled_by']==owner, 'country'].values))&\
-                 (units_df['location'].isin(territories_df.loc[territories_df['controlled_by']!=owner, 'country'].values))&\
-                 (units_df['location']!=target), 'location'].values
-        lost_territories_reward = -1*sum([10/nx.shortest_path_length(self.G, target, r) for r in lost_territories]) #10 is just an arbitrary number here, can modify
+        old_controlled = old_territories_df.filter(
+            pl.col('controlled_by') == owner
+        ).select('country').collect().to_series().to_numpy()
+        
+        new_not_controlled = territories_df.filter(
+            pl.col('controlled_by') != owner
+        ).select('country').collect().to_series().to_numpy()
+        
+        lost_territories = units_df.filter(
+            (pl.col('location').is_in(old_controlled)) &
+            (pl.col('location').is_in(new_not_controlled)) &
+            (pl.col('location') != target)
+        ).select('location').collect().to_series().to_numpy()
+        
+        lost_territories_reward = -1*sum([10/nx.shortest_path_length(self.G, target, r) for r in lost_territories])
 
-        controlled_scs = territories_df.loc[(territories_df['sc'])&(territories_df['sc_control']==owner), 'country'].values
+        controlled_scs = territories_df.filter(
+            (pl.col('sc')) & (pl.col('sc_control') == owner)
+        ).select('country').collect().to_series().to_numpy()
+        
         if len(controlled_scs) == 0:
             mean_sc_dist_ratio_reward = 0
         else:
-            # print(allies)
-            # print(owner)
-            # print(resolved_orders)
-            # print(resolved_orders.loc[~resolved_orders['owner'].isin(allies[owner]), ['start', 'end']].values)
-            unallied_start, unallied_end = list(zip(*resolved_orders.loc[~resolved_orders['owner'].isin(allies[owner]), ['start', 'end']].values))
+            unallied_orders = resolved_orders.filter(
+                ~pl.col('owner').is_in(allies[owner])
+            ).select(['start', 'end']).collect().rows()
+            
+            unallied_start, unallied_end = list(zip(*unallied_orders))
             unallied_mean_dist_start = np.mean([nx.shortest_path_length(self.G, l, r) for r in unallied_start for l in controlled_scs])
             unallied_mean_dist_end = np.mean([nx.shortest_path_length(self.G, l, r) for r in unallied_end for l in controlled_scs])
             mean_sc_dist_ratio_reward = unallied_mean_dist_end/unallied_mean_dist_start
+        
         calc_time_diff(begin, 'calc_order_reward')
         return sum([target_control_reward, mean_dist_ratio_reward, lost_territories_reward, mean_sc_dist_ratio_reward])
 
     def calc_unit_performance_reward(self, units_df, c, unit_id, unit_rewards):
         begin = time()
         mean_unit_rewards = np.mean([d[unit_id]['reward'] for d in unit_rewards])
-        owner_unit_ids = units_df.loc[units_df['owner']==c, 'unit_id'].tolist()
+        owner_unit_ids = units_df.filter(pl.col('owner') == c).select('unit_id').collect().to_series().to_list()
         mean_owner_rewards = np.mean([d[o_id]['reward'] for d in unit_rewards for o_id in owner_unit_ids])
         calc_time_diff(begin, 'calc_unit_performance_reward')
         return mean_owner_rewards - mean_unit_rewards
 
     def calc_owner_disband_unit_reward(self, total_build_rewards_grads):
         begin = time()
-    #     print(total_build_rewards_grads)
-        # subtract mean unit reward after and before disband for each country
         pre_dict = {c:[] for c in ['france','italy','england','russia','germany','austria','turkey']}
         post_dict = {c:[] for c in ['france','italy','england','russia','germany','austria','turkey']}
         for d in total_build_rewards_grads[:2]:
-    #         print(d)
             for k, v in d.items():
                 pre_dict[v['owner']].append(v['reward'])
         for d in total_build_rewards_grads[2:]:
             for k, v in d.items():
                 post_dict[v['owner']].append(v['reward'])
-    #     for m in [d for l in total_build_rewards_grads[:2] for d in l]:
-    #         pre_dict[m['owner']].append(m['reward'])
-    #     for m in [d for l in total_build_rewards_grads[2:] for d in l]:
-    #         post_dict[m['owner']].append(m['reward'])
         calc_time_diff(begin, 'calc_owner_disband_unit_reward')
         return {c: np.mean(post_dict[c])-np.mean(pre_dict[c]) for c in ['france','italy','england','russia','germany','austria','turkey']}
 
@@ -167,12 +187,9 @@ class RewardsCalculator:
 
     def discount_normalize_apply_build_rewards(self, all_build_rewards_grads, discount_factor):
         begin = time()
-        #[{'france':{uid:{reward:value, grads:gradients}, uid:{reward:value, grads:gradients}}..., 'russia':{uid:{reward:value, grads:gradients}, uid:{reward:value, grads:gradients}}...}...{'france':{...}, 'russia':{}...}...]
-        #take mean value for last set of rewards for country, apply discounted mean reward to all previous rewards for country, iterate
         flat_rewards = [v_2['reward'] for v_1 in all_build_rewards_grads[-1].values() for v_2 in v_1.values()]
         for step in range(len(all_build_rewards_grads)-2, -1, -1):
             mean_country_rewards = {k:np.mean([v_2['reward'] for v_2 in v.values()])*discount_factor for k, v in all_build_rewards_grads[step+1].items()}
-            #{'france':last_step_average_discounted_reward, 'russia':last_step_average_discounted_reward}
             all_build_rewards_grads[step] = {k_1:
                                              {k_2:
                                               {'reward':v_2['reward']+mean_country_rewards[k_1],
@@ -192,46 +209,76 @@ class RewardsCalculator:
                     except Exception as e:
                         print(f"Skipped processing reward for unit {u} belonging to {c}: Reward: {all_build_rewards_grads[i][c][u]['reward']}, Grads: {all_build_rewards_grads[i][c][u]['grads']}")
         calc_time_diff(begin, 'discount_normalize_apply_build_rewards')
-        return reward_grads #all_build_rewards_grads
+        return reward_grads
 
 
 def make_model_input_arrays(owner, units_df, territories_df, move=False, unit=None, num_builds=0):
     begin = time()
-    out_sub = territories_df['country'].to_frame().merge(units_df, how = 'left', left_on = 'country', right_on = 'location')[['country', 'owner', 'type', 'unit_id']].fillna('unoccupied')
-    allies_array = ((out_sub['owner']==owner)&(out_sub['country']!=unit)).astype(int).tolist()
-    enemies_array = (~(out_sub['owner'].isin([owner, 'unoccupied']))).astype(int).tolist()
-    open_array = (out_sub['owner']=='unoccupied').astype(int).tolist()
-    combined_array = [1 if a == 1 else 0 if o == 1 else -1 if e == 1 else 1 for a, e, o in zip(allies_array, enemies_array, open_array)]
-#     unit_type_array = (out_sub['type']=='army').astype(int).tolist()
-    unit_type_array = [1 if t == 'army' else -1 if t == 'fleet' else 0 for t in (out_sub['type']).tolist()]
+    # Perform left join
+    out_sub = territories_df.select('country').join(
+        units_df.select(['location', 'owner', 'type', 'unit_id']),
+        left_on='country',
+        right_on='location',
+        how='left'
+    ).with_columns([
+        pl.col('owner').fill_null('unoccupied'),
+        pl.col('type').fill_null('unoccupied'),
+        pl.col('unit_id').fill_null('unoccupied')
+    ])
+    
+    # Collect once for efficiency
+    out_sub_collected = out_sub.collect()
+    
+    allies_array = ((out_sub_collected['owner'] == owner) & (out_sub_collected['country'] != unit)).to_list()
+    enemies_array = (~out_sub_collected['owner'].is_in([owner, 'unoccupied'])).to_list()
+    open_array = (out_sub_collected['owner'] == 'unoccupied').to_list()
+    combined_array = [1 if a else 0 if o else -1 if e else 1 for a, e, o in zip(allies_array, enemies_array, open_array)]
+    unit_type_array = [1 if t == 'army' else -1 if t == 'fleet' else 0 for t in out_sub_collected['type'].to_list()]
+    
     if move:
-        active_unit_array = (out_sub['country']==unit).astype(int).tolist()
-#         return active_unit_array, allies_array, enemies_array, open_array, unit_type_array
+        active_unit_array = (out_sub_collected['country'] == unit).to_list()
         calc_time_diff(begin, 'make_model_input_arrays')
         return active_unit_array, combined_array, unit_type_array
     else:
         if num_builds > 0:
-            possible_choices = territories_df.loc[(territories_df['start_control']==owner)&\
-                                                  (territories_df['controlled_by']==owner)&\
-                                                  (territories_df['sc'])&\
-                                                  (~territories_df['country'].str.split('_').str[0].isin(units_df['location'].str.split('_').str[0])),
-                                                  'country'].tolist()
-            build_disband_choices = out_sub['country'].isin(possible_choices).astype(int).tolist()
+            possible_choices = territories_df.filter(
+                (pl.col('start_control') == owner) &
+                (pl.col('controlled_by') == owner) &
+                (pl.col('sc')) &
+                (~pl.col('country').str.split('_').list.get(0).is_in(
+                    units_df.select('location').collect().to_series().str.split('_').list.get(0)
+                ))
+            ).select('country').collect().to_series().to_list()
+            build_disband_choices = out_sub_collected['country'].is_in(possible_choices).to_list()
         elif num_builds < 0:
             build_disband_choices = allies_array
         else:
-            build_disband_choices = [0]*out_sub.shape[0]
-#         return build_disband_choices, allies_array, enemies_array, open_array, unit_type_array
+            build_disband_choices = [0] * out_sub_collected.height
         calc_time_diff(begin, 'make_model_input_arrays')
         return build_disband_choices, combined_array, unit_type_array
 
 def make_allies_model_input_arrays(owner, units_df, territories_df):
-    possible_allies = [u for u in units_df["owner"].unique().tolist() if u != owner]
-    out_sub = territories_df['country'].to_frame().merge(units_df, how = 'left', left_on = 'country', right_on = 'location')[['country', 'owner', 'type', 'unit_id']].fillna('unoccupied')
-    self_array = (out_sub['owner']==owner).astype(int).tolist()
-    enemies_array = (~(out_sub['owner'].isin([owner, 'unoccupied']))).astype(int).tolist()
-    open_array = (out_sub['owner']=='unoccupied').astype(int).tolist()
-    combined_array = [1 if a == 1 else 0 if o == 1 else -1 if e == 1 else 1 for a, e, o in zip(self_array, enemies_array, open_array)]
-    unit_type_array = [1 if t == 'army' else -1 if t == 'fleet' else 0 for t in (out_sub['type']).tolist()]
-    possible_allies_arrays = [(out_sub['owner']==a).astype(int).tolist() for a in possible_allies]
+    possible_allies = [u for u in units_df.select('owner').unique().collect().to_series().to_list() if u != owner]
+    
+    out_sub = territories_df.select('country').join(
+        units_df.select(['location', 'owner', 'type', 'unit_id']),
+        left_on='country',
+        right_on='location',
+        how='left'
+    ).with_columns([
+        pl.col('owner').fill_null('unoccupied'),
+        pl.col('type').fill_null('unoccupied'),
+        pl.col('unit_id').fill_null('unoccupied')
+    ])
+    
+    # Collect once for efficiency
+    out_sub_collected = out_sub.collect()
+    
+    self_array = (out_sub_collected['owner'] == owner).to_list()
+    enemies_array = (~out_sub_collected['owner'].is_in([owner, 'unoccupied'])).to_list()
+    open_array = (out_sub_collected['owner'] == 'unoccupied').to_list()
+    combined_array = [1 if a else 0 if o else -1 if e else 1 for a, e, o in zip(self_array, enemies_array, open_array)]
+    unit_type_array = [1 if t == 'army' else -1 if t == 'fleet' else 0 for t in out_sub_collected['type'].to_list()]
+    possible_allies_arrays = [(out_sub_collected['owner'] == a).to_list() for a in possible_allies]
+    
     return combined_array, unit_type_array, possible_allies_arrays, possible_allies

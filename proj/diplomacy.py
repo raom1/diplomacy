@@ -3,7 +3,7 @@ import pickle
 from collections import Counter
 from itertools import combinations
 import numpy as np
-import pandas as pd
+import polars as pl
 import ast
 import copy
 import networkx as nx
@@ -71,10 +71,14 @@ def initialize_game_assets():
 
 	G, territories, convoy_pairs, convoyable_countries = pkl_assets
 
-	territories_df = pd.read_csv("assets/game_assets/territories_df.csv")
-	territories_df["connected_to"] = territories_df["connected_to"].apply(ast.literal_eval)
-	# territories_df["coords"] = territories_df["coords"].apply(ast.literal_eval)
-	units_df = pd.read_csv("assets/game_assets/units_df.csv")
+	territories_df = pl.scan_csv("assets/game_assets/territories_df.csv")
+	territories_df = territories_df.with_columns(
+		pl.col("connected_to").map_elements(ast.literal_eval, return_dtype=pl.Object)
+	)
+	# territories_df = territories_df.with_columns(
+	# 	pl.col("coords").map_elements(ast.literal_eval, return_dtype=pl.Object)
+	# )
+	units_df = pl.scan_csv("assets/game_assets/units_df.csv")
 
 	return territories, territories_df, units_df, G, convoy_pairs, convoyable_countries
 
@@ -92,22 +96,29 @@ def play_one_round(policy, units_df, territories_df, o = None, retreat = False, 
         o = input('input all orders: ')
         o = ast.literal_eval(o)
     resolved_orders, original_orders = move_resolver.resolve_submitted_moves(units_df, territories_df, orders_list=o)
-    resolved_orders['target'] = targets
-    original_orders['target'] = targets
+    resolved_orders = resolved_orders.with_columns(pl.lit(targets).alias('target'))
+    original_orders = original_orders.with_columns(pl.lit(targets).alias('target'))
     if not retreat:
-        need_retreat = resolved_orders[resolved_orders['dislodged']]
-        for ind, s in need_retreat['start'].items():
+        need_retreat = resolved_orders.filter(pl.col('dislodged'))
+        for row in need_retreat.collect().iter_rows(named=True):
+            ind = row['__index__'] if '__index__' in row else None
+            s = row['start']
             try:
                 outcome, (start, order, end, support, convoy) = move_resolver.check_order(units_df, territories_df, s, 'retreat')
                 if order == 'disband':
-                    resolved_orders.loc[resolved_orders['start']==s, 'order'] = 'disband'
-                    need_retreat = need_retreat.drop(ind)
+                    resolved_orders = resolved_orders.with_columns(
+                        pl.when(pl.col('start') == s)
+                        .then(pl.lit('disband'))
+                        .otherwise(pl.col('order'))
+                        .alias('order')
+                    )
+                    need_retreat = need_retreat.filter(pl.col('start') != s)
             except Exception as e:
                 continue
-        if len(need_retreat) > 0:
+        if len(need_retreat.collect()) > 0:
             if human:
                 print('Units that need to retreat:')
-                for c in need_retreat['start'].tolist():
+                for c in need_retreat.collect()['start'].to_list():
                     print(c)
                 # TO DO: Show updated map to help with retreats
                 r = input('Enter orders for retreats: ')
@@ -120,17 +131,40 @@ def play_one_round(policy, units_df, territories_df, o = None, retreat = False, 
                 drop_inds = []
                 for ind, (s, o, e) in enumerate(r):
                     if o == 'disband':
-                        resolved_orders.loc[resolved_orders['start']==s, 'order'] = 'disband'
+                        resolved_orders = resolved_orders.with_columns(
+                            pl.when(pl.col('start') == s)
+                            .then(pl.lit('disband'))
+                            .otherwise(pl.col('order'))
+                            .alias('order')
+                        )
                         drop_inds.append(ind)
                 r = [m for i, m in enumerate(r) if i not in drop_inds]
                 assert not any([o == 'disband' for s, o, e in r]), 'still have some disband orders: {}'.format(r)
             resolved_retreats = play_one_round(policy, units_df, territories_df, r, retreat=True, season=season, move_resolver=move_resolver, allies = allies)
-            resolved_retreats.loc[resolved_retreats['success']==False, 'order'] = 'disband'
-            resolved_retreats.loc[resolved_retreats['order']=='move', 'order'] = 'retreat'
-            for c in resolved_retreats['start']:
-                resolved_orders.loc[resolved_orders['start']==c, ['start', 'order', 'end', 'support', 'convoy', 'count']] = resolved_retreats.loc[resolved_retreats['start']==c, ['start', 'order', 'end', 'support', 'convoy', 'count']].values[0].tolist()
-        units_df = resolved_orders[resolved_orders['order'] != 'disband'][['end', 'type', 'owner', 'unit_id', 'metadata']]
-        units_df.columns = ['location', 'type', 'owner', 'unit_id', 'metadata']
+            resolved_retreats = resolved_retreats.with_columns(
+                pl.when(~pl.col('success'))
+                .then(pl.lit('disband'))
+                .otherwise(pl.col('order'))
+                .alias('order')
+            )
+            resolved_retreats = resolved_retreats.with_columns(
+                pl.when(pl.col('order') == 'move')
+                .then(pl.lit('retreat'))
+                .otherwise(pl.col('order'))
+                .alias('order')
+            )
+            for c in resolved_retreats.collect()['start'].to_list():
+                retreat_row = resolved_retreats.filter(pl.col('start') == c).select(['start', 'order', 'end', 'support', 'convoy', 'count']).collect().row(0, named=True)
+                resolved_orders = resolved_orders.with_columns([
+                    pl.when(pl.col('start') == c).then(pl.lit(retreat_row['start'])).otherwise(pl.col('start')).alias('start'),
+                    pl.when(pl.col('start') == c).then(pl.lit(retreat_row['order'])).otherwise(pl.col('order')).alias('order'),
+                    pl.when(pl.col('start') == c).then(pl.lit(retreat_row['end'])).otherwise(pl.col('end')).alias('end'),
+                    pl.when(pl.col('start') == c).then(pl.lit(retreat_row['support'])).otherwise(pl.col('support')).alias('support'),
+                    pl.when(pl.col('start') == c).then(pl.lit(retreat_row['convoy'])).otherwise(pl.col('convoy')).alias('convoy'),
+                    pl.when(pl.col('start') == c).then(pl.lit(retreat_row['count'])).otherwise(pl.col('count')).alias('count'),
+                ])
+        units_df = resolved_orders.filter(pl.col('order') != 'disband').select(['end', 'type', 'owner', 'unit_id', 'metadata'])
+        units_df = units_df.rename({'end': 'location'})
         calc_time_diff(begin, 'play_one_round')
         return units_df, resolved_orders, original_orders, season, *move_resolver.update_territories_df(units_df, territories_df, season)
     else:
@@ -139,9 +173,11 @@ def play_one_round(policy, units_df, territories_df, o = None, retreat = False, 
 
 def check_win(territories_df, rounds):
     begin = time()
-    sc_count = territories_df[(territories_df['sc'])&(territories_df['coast']==False)]['sc_control'].value_counts()
-    for c, scs in sc_count.items():
-        if (scs >= 18) or (rounds >= max_num_rounds and scs == sc_count.max()):
+    sc_count = territories_df.filter((pl.col('sc')) & (~pl.col('coast'))).group_by('sc_control').len().sort('len', descending=True)
+    for row in sc_count.collect().iter_rows(named=True):
+        c = row['sc_control']
+        scs = row['len']
+        if (scs >= 18) or (rounds >= max_num_rounds and scs == sc_count.collect()['len'][0]):
             return c
     calc_time_diff(begin, 'check_win')
     return None
@@ -164,7 +200,9 @@ def main(process_num):
 		for _ in range(num_trials):
 			begin = time()
 			territories, territories_df, units_df, G, convoy_pairs, convoyable_countries = initialize_game_assets()
-			units_df["metadata"] = [{"is_active": owner == active_country, "out_probs_ind": None, "grads_ind": None, "model_ver": None} for owner in units_df["owner"].tolist()]
+			units_df = units_df.with_columns(
+				pl.Series("metadata", [{"is_active": owner == active_country, "out_probs_ind": None, "grads_ind": None, "model_ver": None} for owner in units_df.collect()["owner"].to_list()])
+			)
 			move_resolver = MoveResolver(territories, G, convoy_pairs, convoyable_countries)
 			rewards_calculator = RewardsCalculator(territories, G, convoy_pairs, convoyable_countries)
 			builds_maker = BuildsMaker(territories, G, convoy_pairs, convoyable_countries)
@@ -191,7 +229,9 @@ def main(process_num):
 																									allies=allies,
 																									naive_policy=test_naive_policy,
 																									active_country=active_country) #test_policy
-				units_df["metadata"] = [{"is_active": a, "out_probs_ind": p, "grads_ind": g, "model_ver": v}for a, p, g, v in zip(active_country_list, range(len(all_out_probs)), range(len(all_grads)), all_model_vers)]
+				units_df = units_df.with_columns(
+					pl.Series("metadata", [{"is_active": a, "out_probs_ind": p, "grads_ind": g, "model_ver": v} for a, p, g, v in zip(active_country_list, range(len(all_out_probs)), range(len(all_grads)), all_model_vers)])
+				)
 				units_df, resolved_orders, original_orders, season, old_territories_df, territories_df = play_one_round(test_policy,
 																														units_df,
 																														territories_df,
@@ -202,16 +242,16 @@ def main(process_num):
 																														allies=allies
 																														)
 				# print(f"{units_df}\n{resolved_orders}")
-				assert not any([v > 1 for v in Counter([c.split('_')[0] for c in units_df['location']]).values()]), 'too many units in a country, check units_df'
+				assert not any([v > 1 for v in Counter([c.split('_')[0] for c in units_df.collect()['location'].to_list()]).values()]), 'too many units in a country, check units_df'
 				
 				## CALCULATE MOVE REWARDS ##
 				if apply_rl:
 					if active_country is not None:
-						all_rewards_grads = {uid:{'reward':0, 'grads':np.nan, 'owner':None, 'model_ver':None} for owner, uid in resolved_orders[["owner", "unit_id"]].itertuples(index=None, name=None) if owner == active_country} #'reward':np.nan
+						all_rewards_grads = {uid:{'reward':0, 'grads':np.nan, 'owner':None, 'model_ver':None} for owner, uid in resolved_orders.collect().select(['owner', 'unit_id']).iter_rows() if owner == active_country} #'reward':np.nan
 					else:
-						all_rewards_grads = {uid:{'reward':0, 'grads':np.nan, 'owner':None, 'model_ver':None} for owner, uid in resolved_orders[["owner", "unit_id"]].itertuples(index=None, name=None)}
+						all_rewards_grads = {uid:{'reward':0, 'grads':np.nan, 'owner':None, 'model_ver':None} for owner, uid in resolved_orders.collect().select(['owner', 'unit_id']).iter_rows()}
 					# for grads, ver, (ind, row) in zip(all_grads, all_model_vers, resolved_orders.iterrows()):
-					for ind, row in resolved_orders.iterrows():
+					for row in resolved_orders.collect().iter_rows(named=True):
 						if row["metadata"]['is_active']:
 							grads = all_grads[row["metadata"]['grads_ind']]
 							ver = row["metadata"]['model_ver']
@@ -235,14 +275,16 @@ def main(process_num):
 								all_rewards_grads[row['unit_id']]['model_ver'] = ver
 					# share reward across allied units, adjusted by distance. Only do if active_country is None
 					if active_country is None:
-						for owner, df in list(resolved_orders.groupby('owner')):
-							combos = combinations(df['end'].tolist(), 2)
+						for owner, df in resolved_orders.collect().partition_by('owner', as_dict=True).items():
+							combos = combinations(df['end'].to_list(), 2)
 							for l, r in combos:
 								dist = nx.shortest_path_length(G, l, r) #+ 0.0001 #ensure no div by zero
-								l_reward = all_rewards_grads[df.loc[df['end']==l, 'unit_id'].values[0]]['reward']
-								r_reward = all_rewards_grads[df.loc[df['end']==r, 'unit_id'].values[0]]['reward']
-								all_rewards_grads[df.loc[df['end']==l, 'unit_id'].values[0]]['reward'] += r_reward*(0.5/dist)
-								all_rewards_grads[df.loc[df['end']==r, 'unit_id'].values[0]]['reward'] += l_reward*(0.5/dist)
+								l_unit_id = df.filter(pl.col('end') == l)['unit_id'][0]
+								r_unit_id = df.filter(pl.col('end') == r)['unit_id'][0]
+								l_reward = all_rewards_grads[l_unit_id]['reward']
+								r_reward = all_rewards_grads[r_unit_id]['reward']
+								all_rewards_grads[l_unit_id]['reward'] += r_reward*(0.5/dist)
+								all_rewards_grads[r_unit_id]['reward'] += l_reward*(0.5/dist)
 					total_rewards_grads.append(all_rewards_grads)
 					total_build_rewards_grads.append(all_rewards_grads)
 				if season == 'fall':
@@ -265,7 +307,14 @@ def main(process_num):
 						pre_post_diff = {k: post_build[k] - pre_build[k] for k in pre_build.keys()}
 						num_builds_owner = {}
 						for c in country_iter_list:
-							num_builds_owner[c] = sum((territories_df['sc_control']==c)&(territories_df['sc']==True)&(territories_df['coast']==False)) - sum(units_df['owner']==c)
+							num_builds_owner[c] = (
+								territories_df.filter(
+									(pl.col('sc_control') == c) & 
+									(pl.col('sc') == True) & 
+									(pl.col('coast') == False)
+								).collect().height -
+								units_df.filter(pl.col('owner') == c).collect().height
+							)
 						owner_build_disband_mean_reward = rewards_calculator.calc_owner_disband_unit_reward(total_build_rewards_grads)
 						for k, v in builds_output_dict.items():
 							if v["owner"] == active_country:
@@ -307,10 +356,16 @@ def main(process_num):
 				if winner is not None:
 					print('{} is the winner!'.format(winner))
 					for uid, v in total_rewards_grads[-1].items():
-						if v['owner'] == winner and territories_df[territories_df['country'] == units_df[units_df['unit_id'] == uid]['location'].values[0]]['sc'].values[0]:
+						unit_loc = units_df.filter(pl.col('unit_id') == uid).collect()['location'][0]
+						country = territories_df.filter(pl.col('country') == unit_loc).collect()['sc'][0]
+						if v['owner'] == winner and country:
 							total_rewards_grads[-1][uid]['reward'] += 100
 					winners.append(winner)
-					end_sc_state.append(territories_df[(territories_df['sc'])&(~territories_df['coast'])]['sc_control'].value_counts())
+					end_sc_state.append(
+						territories_df.filter((pl.col('sc')) & (~pl.col('coast')))
+						.group_by('sc_control').len()
+						.collect()
+					)
 			num_rounds.append(rounds)
 			## UPDATE MOVE GRADIENTS ##
 			# print(total_rewards_grads)
@@ -402,5 +457,3 @@ if __name__ == "__main__":
 		# p.start()
 		# p.join()
 	# main()
-
-

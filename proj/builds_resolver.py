@@ -1,4 +1,4 @@
-import pandas as pd
+import polars as pl
 from collections import Counter
 from itertools import combinations
 import numpy as np
@@ -30,20 +30,34 @@ class BuildsMaker:
             #     policy = naive_builds_policy
             # else:
             #     policy = policy
-            num_builds = sum((territories_df['sc_control']==c)&(territories_df['sc']==True)&(territories_df['coast']==False)) - sum(units_df['owner']==c)
+            num_builds = (
+                territories_df.filter(
+                    (pl.col('sc_control') == c) &
+                    (pl.col('sc') == True) &
+                    (pl.col('coast') == False)
+                ).collect().height -
+                units_df.filter(pl.col('owner') == c).collect().height
+            )
             # print(f"{c=}, {num_builds=}")
             if num_builds > 0:
                 if human:
                     b = input('Enter builds [(location, unit type)]: ')
                     b = ast.literal_eval(b)
+                    valid_locs = territories_df.filter(
+                        (pl.col('start_control') == c) &
+                        (pl.col('sc'))
+                    ).collect()['country'].to_list()
+                    occupied_locs = units_df.collect()['location'].to_list()
+                    controlled_locs = territories_df.filter(pl.col('controlled_by') == c).collect()['country'].to_list()
                     for l, ut in b:
-                        assert l in territories_df[(territories_df['start_control']==c)&(territories_df['sc'])]['country'].tolist(), 'cannot build in {}, not a starting supply center for {}'.format(l, c)
-                        assert l not in units_df['location'], 'cannot build in {}, territory is already occupied'.format(l)
-                        assert l in territories_df[territories_df['controlled_by']==c]['country'], "cannot build in {}, no longer under {}'s control".format(l, c)
-                        build_country_ut = territories_df.loc[territories_df['country']==l, 'unit_type'].values[0]
+                        assert l in valid_locs, 'cannot build in {}, not a starting supply center for {}'.format(l, c)
+                        assert l not in occupied_locs, 'cannot build in {}, territory is already occupied'.format(l)
+                        assert l in controlled_locs, "cannot build in {}, no longer under {}'s control".format(l, c)
+                        build_country_ut = territories_df.filter(pl.col('country') == l).collect()['unit_type'][0]
                         assert ut == build_country_ut or build_country_ut == 'both', 'cannot build a {} in {}, choose the other unit type'.format(ut, c)
                     b = [(a[0], a[1], c, str(uuid4())) for a in b]
-                    units_df = pd.concat([units_df, pd.DataFrame(b, columns = units_df.columns)], ignore_index=True)
+                    new_builds = pl.DataFrame(b, schema=units_df.collect().columns).lazy()
+                    units_df = pl.concat([units_df, new_builds])
                 else:
                     for build in range(num_builds, 0, -1):
                         build_policy_out = policy(num_builds, c, model, units_df, loss_fn, territories_df)
@@ -60,11 +74,12 @@ class BuildsMaker:
                                 metadata["is_active"] = False
                             build_loc = (build_loc[0], build_loc[1], c, str(uuid4()), metadata)
                             builds_output_dict[build_loc[3]] = {'rewards': [], 'grads': grads, 'owner': c}
-                            units_df = pd.concat([units_df, pd.DataFrame([build_loc], columns = units_df.columns)], ignore_index=True)
+                            new_build = pl.DataFrame([build_loc], schema=units_df.collect().columns).lazy()
+                            units_df = pl.concat([units_df, new_build])
             if num_builds < 0:
                 if human:
                     b = input('Enter units to disband (list of countries): ')
-                    units_df = units_df[~units_df['location'].isin(b)]
+                    units_df = units_df.filter(~pl.col('location').is_in(b))
                 else:
                     for disband in range(num_builds, 0, 1):
                         build_rewards_list = []
@@ -75,16 +90,15 @@ class BuildsMaker:
                             print(disband_policy_out)
                             disband_loc, army_proba, grads = (disband_policy_out, np.nan), np.nan, np.nan
                         try:
-                            unit_id = units_df.loc[units_df['location'] == disband_loc[0], 'unit_id'].values[0]
+                            unit_id = units_df.filter(pl.col('location') == disband_loc[0]).collect()['unit_id'][0]
                         except IndexError as e:
-                            print(units_df)
+                            print(units_df.collect())
                             print(disband_loc)
                             raise e
                         if c == active_country:
                             build_rewards_list.append(rewards_calculator.calc_unit_performance_reward(units_df, c, unit_id, unit_rewards))
                         builds_output_dict[unit_id] = {'rewards': build_rewards_list, 'grads': grads, 'owner': c}
-                        units_df = units_df[~(units_df['location']==disband_loc[0])]
+                        units_df = units_df.filter(~(pl.col('location') == disband_loc[0]))
         calc_time_diff(begin, 'make_builds')
-        return units_df.reset_index(drop=True), builds_output_dict
-
-
+        # Reset index equivalent - Polars doesn't have index, but we can ensure proper ordering
+        return units_df, builds_output_dict

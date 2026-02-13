@@ -1,4 +1,4 @@
-import pandas as pd
+import polars as pl
 from collections import Counter
 from itertools import combinations
 import numpy as np
@@ -23,7 +23,7 @@ from utils.rl_utils import make_model_input_arrays, make_allies_model_input_arra
 def test_policy(target_territories_list, unit, owner, model, units_df, territories_df, loss_fn):
     begin = time()
     active_unit_array, combined_array, unit_type_array = make_model_input_arrays(owner, units_df, territories_df, move=True, unit=unit)
-    if units_df[units_df['location']==unit]['metadata'].tolist()[0]["is_active"]:
+    if units_df.filter(pl.col('location') == unit).select('metadata').collect().to_series()[0]["is_active"]:
         out_probs = model(torch.tensor(torch.tensor(np.array([active_unit_array, combined_array, unit_type_array])[np.newaxis]).float(), requires_grad=True))
     else:
         out_probs_shape = list(model.parameters())[-1].shape[0]
@@ -49,7 +49,7 @@ def test_policy(target_territories_list, unit, owner, model, units_df, territori
         print(combined_array)
         print(unit_type_array)
         raise TypeError
-    if units_df[units_df['location']==unit]['metadata'].tolist()[0]["is_active"]:
+    if units_df.filter(pl.col('location') == unit).select('metadata').collect().to_series()[0]["is_active"]:
         loss = loss_fn(out_probs, y_target)
         loss.backward()
         grads = [param.grad for param in model.parameters()]
@@ -66,29 +66,27 @@ def test_build_policy(num_builds, owner, model, units_df, build_loss_fn, territo
     # make the proportion of army units the action probability, rather than random uniform
     if num_builds < 0:
         try:
-            unit_type_count = units_df[units_df['owner'] == owner]['type'].value_counts().sort_index()
-            action_prob = unit_type_count['army']/sum(unit_type_count)
-        except KeyError as e:
-            action_prob = 0/sum(unit_type_count)
+            unit_type_count = units_df.filter(pl.col('owner') == owner).select('type').collect().to_series().value_counts().sort('type')
+            army_count = unit_type_count.filter(pl.col('type') == 'army').select('count').collect().to_series()[0]
+            total_count = unit_type_count.select('count').sum().collect().to_series()[0]
+            action_prob = army_count / total_count
+        except (IndexError, pl.exceptions.ColumnNotFoundError) as e:
+            action_prob = 0 / unit_type_count.select('count').sum().collect().to_series()[0]
     elif num_builds > 0:
-        available_build_types = territories_df.loc[(territories_df['start_control']==owner)&\
-                                              (territories_df['controlled_by']==owner)&\
-                                              (territories_df['sc'])&\
-                                              (~territories_df['country'].str.split('_').str[0].isin(units_df['location'].str.split('_').str[0])),
-                                                  'unit_type'].tolist()
-        # commenting out for now, may need to add back later. Didn't work when calculating loss with pytorch
-        # try:
-        #     action_prob_offset = sum([t != 'both' for t in available_build_types])/len(available_build_types)
-        # except ZeroDivisionError:
-        #     action_prob_offset = 0
-        # action_prob = torch.rand(1) + action_prob_offset
-    # print(f"{units_df[units_df['owner']==owner]['metadata'].tolist()[0]['is_active']}")
-    if units_df[units_df['owner']==owner]['metadata'].tolist()[0]["is_active"]:
+        available_build_types = territories_df.filter(
+            (pl.col('start_control') == owner) &
+            (pl.col('controlled_by') == owner) &
+            (pl.col('sc')) &
+            (~pl.col('country').str.split('_').list.get(0).is_in(
+                units_df.select('location').collect().to_series().str.split('_').list.get(0)
+            ))
+        ).select('unit_type').collect().to_series().to_list()
+    
+    if units_df.filter(pl.col('owner') == owner).select('metadata').collect().to_series()[0]["is_active"]:
         out_probs = model(torch.tensor(torch.tensor(np.array([build_disband_choices, combined_array, unit_type_array])[np.newaxis]).float(), requires_grad=True))
     else:
         out_probs = torch.tensor([[0.5, 0.5]])
-    # print(out_probs)
-    # out_probs += action_prob # also commented for switch to pytorch
+    
     rand_prob = torch.rand(1)
     cumsum = torch.cumsum(out_probs[0], dim=0)
     try:
@@ -102,7 +100,7 @@ def test_build_policy(num_builds, owner, model, units_df, build_loss_fn, territo
             action = (torch.tensor([len(cumsum) - 1], dtype=torch.int64),)
     y_target = torch.zeros(1, len(out_probs[0]))
     y_target[0, action] = 1
-    if units_df[units_df['owner']==owner]['metadata'].tolist()[0]["is_active"]:
+    if units_df.filter(pl.col('owner') == owner).select('metadata').collect().to_series()[0]["is_active"]:
         try:
             loss = build_loss_fn(out_probs, y_target)
         except RuntimeError:
@@ -115,23 +113,27 @@ def test_build_policy(num_builds, owner, model, units_df, build_loss_fn, territo
         grads = [[]]
     build_disband_list = ['army', 'fleet']
     build_disband = build_disband_list[action[0].numpy()[0]]
-    all_choices = territories_df[[bool(i) for i in build_disband_choices]]
-    model_choices = all_choices.loc[territories_df['unit_type'].isin(['both', build_disband]), 'country'].tolist()
-    if all_choices.shape[0] == 0:
+    all_choices = territories_df.filter(pl.Series(build_disband_choices))
+    model_choices = all_choices.filter(
+        pl.col('unit_type').is_in(['both', build_disband])
+    ).select('country').collect().to_series().to_list()
+    
+    if all_choices.collect().height == 0:
         build_disband_choice = None
-    elif len(model_choices) == 0: # and all_choices.shape[0] > 0
-        assert build_disband not in units_df[units_df['owner']==owner]['type'].tolist(), '{} does have {}, check what went wrong'.format(owner, build_disband)
-        #print('TO DO: Skip model prediction if only one unit type for owner')
+    elif len(model_choices) == 0:
+        assert build_disband not in units_df.filter(pl.col('owner') == owner).select('type').collect().to_series().to_list(), '{} does have {}, check what went wrong'.format(owner, build_disband)
         if build_disband == 'fleet':
             build_disband = 'army'
         else:
             build_disband = 'fleet'
-        model_choices = all_choices.loc[territories_df['unit_type'].isin(['both', build_disband]), 'country'].tolist()
+        model_choices = all_choices.filter(
+            pl.col('unit_type').is_in(['both', build_disband])
+        ).select('country').collect().to_series().to_list()
         build_disband_choice = random.choice(model_choices)
     else:
         build_disband_choice = random.choice(model_choices)
     calc_time_diff(begin, 'test_build_policy')
-    return (build_disband_choice, build_disband), out_probs, grads #army_proba
+    return (build_disband_choice, build_disband), out_probs, grads
 
 
 def test_naive_policy(target_territories_list, output_dim):
@@ -146,11 +148,15 @@ def test_naive_policy(target_territories_list, output_dim):
 def test_naive_build_policy(num_builds, owner, model, units_df, build_loss_fn, territories_df):
     begin = time()
     if num_builds > 0:
-        possible_builds = list(territories_df.loc[(territories_df['start_control']==owner)&\
-                                                  (territories_df['controlled_by']==owner)&\
-                                                  (territories_df['sc'])&\
-                                                  (~territories_df['country'].str.split('_').str[0].isin(units_df['location'].str.split('_').str[0])),
-                                                  ['country', 'unit_type']].itertuples(index=False, name=None))
+        possible_builds = territories_df.filter(
+            (pl.col('start_control') == owner) &
+            (pl.col('controlled_by') == owner) &
+            (pl.col('sc')) &
+            (~pl.col('country').str.split('_').list.get(0).is_in(
+                units_df.select('location').collect().to_series().str.split('_').list.get(0)
+            ))
+        ).select(['country', 'unit_type']).collect().rows()
+        
         cleaned_possible_builds = []
         for b in possible_builds:
             if b[1] == 'both':
@@ -167,18 +173,19 @@ def test_naive_build_policy(num_builds, owner, model, units_df, build_loss_fn, t
         except IndexError:
             to_build = (None, None)
         calc_time_diff(begin, 'test_naive_build_policy')
-        return to_build, [1/territories_df.shape[0]]*territories_df.shape[0], [[]]
+        return to_build, [1/territories_df.collect().height]*territories_df.collect().height, [[]]
     elif num_builds < 0:
-        units_sub = units_df.loc[units_df['owner']==owner, 'location'].tolist()
+        units_sub = units_df.filter(pl.col('owner') == owner).select('location').collect().to_series().to_list()
         calc_time_diff(begin, 'test_naive_build_policy')
-        return (random.choice(units_sub), 'army'), [1/territories_df.shape[0]]*territories_df.shape[0], [[]] #disbands
+        return (random.choice(units_sub), 'army'), [1/territories_df.collect().height]*territories_df.collect().height, [[]]
+
 
 def allies_policy(target_territories_list, unit, owner, model, units_df, territories_df, loss_fn):
     begin = time()
     combined_array, unit_type_array, possible_allies_arrays, possible_allies = make_allies_model_input_arrays(owner, units_df, territories_df)
     possible_allies_probs = []
     for ally_array in possible_allies_array:
-        if units_df[units_df['location']==unit]['metadata'].tolist()[0]["is_active"]:
+        if units_df.filter(pl.col('location') == unit).select('metadata').collect().to_series()[0]["is_active"]:
             out_prob = model(torch.tensor(torch.tensor(np.array([combined_array, unit_type_array, ally_array])[np.newaxis]).float(), requires_grad=True))
         else:
             out_probs_shape = list(model.parameters())[-1].shape[0]
@@ -205,17 +212,7 @@ def allies_policy(target_territories_list, unit, owner, model, units_df, territo
         grads = [param.grad for param in model.parameters()]
     else:
         grads = [[]]
-    # Its possible to have multiple allies, but most likely not on multiple battlefronts. Need to define way to subdivide battlefield. Perhaps group units that can interact (not necessarily strictly adjacent). Need to think about convoys
     
-    # Rewards will be complicated, need to consider success of choosing to ally AND choosing NOT to ally with someone. You can get stabbed and stab
-    # If you chose to ally with someone, did they engage in the coordinated maneuver, did they stab you, how bad was it
-    # if you chose NOT to ally with somone, did they submit moves that expected your cooperation, did you stab them, how bad was it
-
-    # Need to keep track of previous moves to some extent. Have you allied with a country in the past, did they stab you, did you stab them?
-    # ^^ How do this in efficient way?
-
-    # Because running model for each other country, should calc grads and assign rewards for all
-
     target_territory = target_territories_list[action[0].numpy()[0]]
     calc_time_diff(begin, 'test_policy')
     return target_territory, out_probs, grads

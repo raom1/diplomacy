@@ -1,4 +1,4 @@
-import pandas as pd
+import polars as pl
 from collections import Counter
 from itertools import combinations
 import numpy as np
@@ -36,7 +36,7 @@ class MoveResolver:
 
 	def check_unit_type_valid(self, unit_type, end):
 		begin = time()
-		out = unit_type == self.territories_df.loc[self.territories_df['country']==end, 'unit_type'].values[0] or self.territories_df.loc[self.territories_df['country']==end, 'unit_type'].values[0] == 'both'
+		out = unit_type == self.territories_df.filter(pl.col('country') == end).collect()['unit_type'][0] or self.territories_df.filter(pl.col('country') == end).collect()['unit_type'][0] == 'both'
 		calc_time_diff(begin, 'check_unit_type_valid')
 		return out
 
@@ -59,7 +59,7 @@ class MoveResolver:
 				assert c in self.territories.keys(), '"{}" is not a recognized country, cannot convoy'.format(c)
 		
 		try:
-			unit_type = self.units_df.loc[self.units_df['location']==start, 'type'].values[0]
+			unit_type = self.units_df.filter(pl.col('location') == start).collect()['type'][0]
 		except IndexError:
 			raise AssertionError('no unit in {}'.format(start))
 		
@@ -85,7 +85,7 @@ class MoveResolver:
 			
 		if order == 'retreat':
 	#         print('got to retreat')
-			if all([c in self.units_df['location'].tolist() for c in self.territories[start]['connected_to']]):
+			if all([c in self.units_df.collect()['location'].to_list() for c in self.territories[start]['connected_to']]):
 	#             print('caught')
 				order = 'disband'
 				end = np.nan
@@ -101,7 +101,7 @@ class MoveResolver:
 		convoy_sub = [p for p in self.convoy_pairs if p[0] == unit]
 		convoy_moves = []
 		for c_1, c_2 in convoy_sub:
-			G_sub = nx.Graph(self.G.subgraph([x for x,y in self.G.nodes(data=True) if (x in [c_1, c_2]) or (y['unit_type'] == 'fleet' and not y['coast'] and y in self.units_df['location'].tolist())]))
+			G_sub = nx.Graph(self.G.subgraph([x for x,y in self.G.nodes(data=True) if (x in [c_1, c_2]) or (y['unit_type'] == 'fleet' and not y['coast'] and y in self.units_df.collect()['location'].to_list())]))
 			if G_sub.has_edge(c_1, c_2):
 				G_sub.remove_edge(c_1, c_2)
 			if nx.has_path(G_sub, c_1, c_2):
@@ -114,32 +114,32 @@ class MoveResolver:
 		orders_list = []
 		if not retreat:
 			orders_list.append((unit, 'hold', unit))
-			if unit in self.convoyable_countries and self.units_df.loc[self.units_df['location']==unit, 'type'].values[0]=='army':
+			if unit in self.convoyable_countries and self.units_df.filter(pl.col('location') == unit).collect()['type'][0]=='army':
 				orders_list.extend(self.make_convoy_moves(unit))
-		connected_countries = [con for con in self.territories_df.loc[self.territories_df['country']==unit, 'connected_to'].values[0] if con not in excluded_ends]
+		connected_countries = [con for con in self.territories_df.filter(pl.col('country') == unit).collect()['connected_to'][0] if con not in excluded_ends]
 		for c in connected_countries:
 			orders_list.append((unit, 'move', c))
 			if not retreat:
 				try:
 					orders_list.append((unit, 'support', (c, c)))
-					for c_2 in self.territories_df.loc[self.territories_df['country']==c, 'connected_to'].values[0]:
+					for c_2 in self.territories_df.filter(pl.col('country') == c).collect()['connected_to'][0]:
 						if c_2 != unit:
 							orders_list.append((unit, 'support', (c_2, c)))
-					if self.territories_df[self.territories_df['country']==unit]['unit_type'].values[0] == 'fleet' and not self.territories_df[self.territories_df['country']==unit]['coast'].values[0]:
-						convoyable_sub = [p for p in self.convoyable_countries if p[0] in self.units_df['location'].tolist()]
+					if self.territories_df.filter(pl.col('country') == unit).collect()['unit_type'][0] == 'fleet' and not self.territories_df.filter(pl.col('country') == unit).collect()['coast'][0]:
+						convoyable_sub = [p for p in self.convoyable_countries if p[0] in self.units_df.collect()['location'].to_list()]
 						for con in convoyable_sub:
 							orders_list.append((unit, 'convoy', (con[0], con[1])))
 				except Exception as e:
 					print(f"{c=}")
 					print(self.territories_df.head())
-					print(self.territories_df.info())
+					print(self.territories_df.schema)
 					raise e
 		final_possible_orders = []
 		for o in orders_list:
 			try:
-				if o[1] == 'support' and o[2][0] in self.units_df['location'].tolist() and self.units_df[self.units_df['location']==o[2][0]]['owner'].values[0] in allies:
+				if o[1] == 'support' and o[2][0] in self.units_df.collect()['location'].to_list() and self.units_df.filter(pl.col('location') == o[2][0]).collect()['owner'][0] in allies:
 					self.check_order(o[0], o[1], support = o[2])
-				elif o[1] == 'convoy' and o[2][0] in self.units_df['location'].tolist() and self.units_df[self.units_df['location']==o[2][0]]['owner'].values[0] in allies:
+				elif o[1] == 'convoy' and o[2][0] in self.units_df.collect()['location'].to_list() and self.units_df.filter(pl.col('location') == o[2][0]).collect()['owner'][0] in allies:
 					self.check_order(o[0], o[1], convoy = o[2])
 				else:
 					self.check_order(o[0], o[1], o[2])
@@ -157,31 +157,31 @@ class MoveResolver:
 		make_orders_timing_dict = {}
 		if model is None:
 			assert sea_model is not None and land_model is not None, 'land_model arg is {}, sea_model arg is {}, both need to have models'.format(land_model, sea_model)
-			sea_policy_country_list = territories_df[territories_df['unit_type'].isin(['fleet', 'both'])]['country'].tolist()
-			land_policy_country_list = territories_df[territories_df['unit_type'].isin(['army', 'both'])]['country'].tolist()
+			sea_policy_country_list = territories_df.filter(pl.col('unit_type').is_in(['fleet', 'both'])).collect()['country'].to_list()
+			land_policy_country_list = territories_df.filter(pl.col('unit_type').is_in(['army', 'both'])).collect()['country'].to_list()
 		else:
-			policy_country_list = territories_df['country'].tolist()
+			policy_country_list = territories_df.collect()['country'].to_list()
 		make_orders_timing_dict['checking_models'] = time() - begin
 		if original_orders is not None:
-			excluded_ends = list(set(original_orders['start'].tolist() + original_orders['end'].tolist())) #account for bounces
+			excluded_ends = list(set(original_orders.collect()['start'].to_list() + original_orders.collect()['end'].to_list())) #account for bounces
 			excluded_ends = [c.split('_')[0] for c in excluded_ends]
-			excluded_ends = territories_df.loc[territories_df['country'].str.split('_').str[0].isin(excluded_ends), 'country'].tolist() #account for coast name differences
+			excluded_ends = territories_df.filter(pl.col('country').str.split('_').list.get(0).is_in(excluded_ends)).collect()['country'].to_list() #account for coast name differences
 			retreat = True
 		else:
 			excluded_ends = []
 			retreat = False
 		make_orders_timing_dict['excluding_ends'] = time() - begin
 		# if active_country is None:
-		orders_dict = {c:{'target': None, 'out_probs': None, 'grads': None, 'order': None, 'model_ver': None} for c in units_df['location'].tolist()}
+		orders_dict = {c:{'target': None, 'out_probs': None, 'grads': None, 'order': None, 'model_ver': None} for c in units_df.collect()['location'].to_list()}
 		# else:
-		# 	orders_dict = {c:{'target': None, 'out_probs': None, 'grads': None, 'order': None, 'model_ver': None} for c in units_df[units_df['owner']==active_country]['location'].tolist()}
+		# 	orders_dict = {c:{'target': None, 'out_probs': None, 'grads': None, 'order': None, 'model_ver': None} for c in units_df.filter(pl.col('owner') == active_country).collect()['location'].to_list()}
 		## Need to add logic for making allies list
 		make_orders_timing_dict['predict_target_for_units'] = []
 		make_orders_timing_dict['make_all_possible_orders_for_units'] = []
 		make_orders_timing_dict['find_group_best_move_for_targets'] = []
 		if not retreat:
 			unit_all_orders_dict = {}
-			for c, owner, unit_type in list(units_df[['location', 'owner', 'type']].itertuples(False, None)):
+			for c, owner, unit_type in list(units_df.collect().select(['location', 'owner', 'type']).iter_rows()):
 				allies_sub = allies[owner]
 				if model is None:
 					if unit_type=='fleet':
@@ -244,7 +244,7 @@ class MoveResolver:
 			targets_list = []
 			model_ver_list = []
 			active_country_list = []
-			for c in units_df['location'].tolist():
+			for c in units_df.collect()['location'].to_list():
 				final_possible_orders = self.make_all_possible_orders(c, retreat, excluded_ends)
 				try:
 					order, out_probs, grads = random.choice(final_possible_orders), np.nan, np.nan
@@ -267,28 +267,36 @@ class MoveResolver:
 		G_sea_sub = nx.Graph(self.G.subgraph([x for x,y in self.G.nodes(data=True) if y['unit_type'] in ['fleet', 'both']]))
 		drop_edges =[]
 		for n_1, n_2, d, in G_sea_sub.edges(data=True):
-			sub = territories_df[territories_df['country'].isin([n_1, n_2])]
-			if sum(sub['unit_type']=='both')==2 and not \
-				sub[(sub['country'].isin(set([a for b in sub['connected_to'].tolist() for a in b])))&(set['unit_type']=='fleet')].shape[0] > 0:
-			# if territories_df.loc[territories_df['country']==n_1, 'unit_type'].values[0] == 'both' and \
-			#     territories_df.loc[territories_df['country']==n_2, 'unit_type'].values[0] == 'both' and not \
-			#     any([t == 'fleet' for t in territories_df.loc[territories_df['country'].isin(set(territories_df.loc[territories_df['country']==n_1, 'connected_to'].values[0])&set(territories_df.loc[territories_df['country']==n_2, 'connected_to'].values[0])), 'unit_type'].tolist()]):
+			sub = territories_df.filter(pl.col('country').is_in([n_1, n_2]))
+			if (sub.filter(pl.col('unit_type') == 'both').collect().height == 2) and not \
+				sub.filter(
+					(pl.col('country').is_in(set([a for b in sub.collect()['connected_to'].to_list() for a in b]))) &
+					(pl.col('unit_type') == 'fleet')
+				).collect().height > 0:
+			# if territories_df.filter(pl.col('country') == n_1).collect()['unit_type'][0] == 'both' and \
+			#     territories_df.filter(pl.col('country') == n_2).collect()['unit_type'][0] == 'both' and not \
+			#     any([t == 'fleet' for t in territories_df.filter(pl.col('country').is_in(set(territories_df.filter(pl.col('country') == n_1).collect()['connected_to'][0])&set(territories_df.filter(pl.col('country') == n_2).collect()['connected_to'][0]))).collect()['unit_type'].to_list()]):
 					drop_edges.append((n_1, n_2))
 		
 		for n_1, n_2 in drop_edges:
 			G_sea_sub.remove_edge(n_1, n_2)
-		G_land_sub = nx.Graph(self.G.subgraph([x for x,y in self.G.nodes(data=True) if y['unit_type'] in ['army', 'both'] and not y['coast']])) # or (y['unit_type']=='fleet' and x in units_df['location'].tolist())
+		G_land_sub = nx.Graph(self.G.subgraph([x for x,y in self.G.nodes(data=True) if y['unit_type'] in ['army', 'both'] and not y['coast']])) # or (y['unit_type']=='fleet' and x in units_df.collect()['location'].to_list())
 		for c, v in sub_moves_dict.items():
-			adj_control = [units_df[units_df['location']==l]['owner'].values for l in territories_df[territories_df['country']==c]['connected_to'].values[0]+[c]]
+			connected_to = territories_df.filter(pl.col('country') == c).collect()['connected_to'][0]
+			adj_control = [units_df.filter(pl.col('location') == l).collect()['owner'] for l in connected_to + [c]]
 			adj_control = [a[0] if len(a)>0 else None for a in adj_control]
 			# add in counts for convoys
 			adj_count = Counter(adj_control)
 			sub_moves_dict[c]['adj_count'] = adj_count #[target]
 			sub_moves_dict[c]['adj_ratio'] = (len(adj_control)-(adj_count[None]+sum([adj_count[a] for a in v['allies']])))/sum([adj_count[a] for a in v['allies']]) #[target]
 			sub_moves_dict[c]['num_choices'] = len(v['orders']) #[target]
-			sub_moves_dict[c]['num_cut_sup'] = units_df[(units_df['location'].isin(set(territories_df[territories_df['country']==c]['connected_to'].values[0])-set(territories_df[territories_df['country']==target]['connected_to'].values[0])))&(~units_df['owner'].isin(v['allies']))].shape[0] #[target]
+			target_connected_to = territories_df.filter(pl.col('country') == target).collect()['connected_to'][0]
+			sub_moves_dict[c]['num_cut_sup'] = units_df.filter(
+				(pl.col('location').is_in(set(connected_to) - set(target_connected_to))) &
+				(~pl.col('owner').is_in(v['allies']))
+			).collect().height #[target]
 			try:
-				if units_df[units_df['location']==c]['type'].values[0] == 'fleet':
+				if units_df.filter(pl.col('location') == c).collect()['type'][0] == 'fleet':
 					sub_moves_dict[c]['dist_target'] = nx.shortest_path_length(G_sea_sub, c, target) #[target]
 				else:
 					sub_moves_dict[c]['dist_target'] = nx.shortest_path_length(G_land_sub, c, target) #[target]
@@ -313,8 +321,8 @@ class MoveResolver:
 			if len(top_choices) > 1:
 				for c in top_choices:
 					inv_imp = 0
-					sc, home_sc, sc_control = territories_df[territories_df['country']==c][['sc', 'start_control', 'sc_control']].iloc[0].tolist()
-					current_occupy = units_df[units_df['location']==c]['owner'].values[0]
+					sc, home_sc, sc_control = territories_df.filter(pl.col('country') == c).select(['sc', 'start_control', 'sc_control']).collect().row(0)
+					current_occupy = units_df.filter(pl.col('location') == c).collect()['owner'][0]
 					if sc:
 						inv_imp += 1
 						if sc_control != current_occupy:
@@ -346,15 +354,15 @@ class MoveResolver:
 						order = (k, 'move', target)
 					else:
 						con_dist = {}
-						for con in territories_df[territories_df['country']==k]['connected_to'].values[0]:
-							if units_df[units_df['location']==k]['type'].values[0] == 'fleet' and\
-								territories_df[territories_df['country']==con]['unit_type'].values[0] in ['fleet', 'both'] and\
+						for con in territories_df.filter(pl.col('country') == k).collect()['connected_to'][0]:
+							if units_df.filter(pl.col('location') == k).collect()['type'][0] == 'fleet' and\
+								territories_df.filter(pl.col('country') == con).collect()['unit_type'][0] in ['fleet', 'both'] and\
 								nx.shortest_path_length(G_sea_sub, k, con) == 1:
 								try:
 									con_dist[con] = nx.shortest_path_length(self.G, con, target)
 								except:
 									con_dist[con] = 1000 #just arbitrarily large number
-							elif units_df[units_df['location']==k]['type'].values[0] == 'army' and territories_df[territories_df['country']==con]['unit_type'].values[0] in ['army', 'both']:
+							elif units_df.filter(pl.col('location') == k).collect()['type'][0] == 'army' and territories_df.filter(pl.col('country') == con).collect()['unit_type'][0] in ['army', 'both']:
 								try:
 									con_dist[con] = nx.shortest_path_length(self.G, con, target)
 								except:
@@ -368,7 +376,7 @@ class MoveResolver:
 				elif k == top_choice and v['dist_target'] == 1:
 					# print('c')
 					if '_' in target:
-						for t in [tar for tar in territories_df[territories_df['country']==k]['connected_to'].values[0] if target_clean in tar]:
+						for t in [tar for tar in territories_df.filter(pl.col('country') == k).collect()['connected_to'][0] if target_clean in tar]:
 							try:
 								self.check_order(k, 'move', t)
 								break
@@ -391,12 +399,12 @@ class MoveResolver:
 					# print('g')
 					#print('non-adjacent caught')
 					con_dist = {}
-					#print(units_df[units_df['location']==k]['type'].values[0])
-					for con in territories_df[territories_df['country']==k]['connected_to'].values[0]:
+					#print(units_df.filter(pl.col('location') == k).collect()['type'][0])
+					for con in territories_df.filter(pl.col('country') == k).collect()['connected_to'][0]:
 						#print(con, target)
-						#print(territories_df[territories_df['country']==con])
-						if units_df[units_df['location']==k]['type'].values[0] == 'fleet' and\
-							territories_df[territories_df['country']==con]['unit_type'].values[0] in ['fleet', 'both'] and\
+						#print(territories_df.filter(pl.col('country') == con))
+						if units_df.filter(pl.col('location') == k).collect()['type'][0] == 'fleet' and\
+							territories_df.filter(pl.col('country') == con).collect()['unit_type'][0] in ['fleet', 'both'] and\
 							nx.shortest_path_length(G_sea_sub, k, con) == 1:
 							#print('fleet caught')
 							try:
@@ -404,7 +412,7 @@ class MoveResolver:
 							except:
 								#print('fleet except caught')
 								con_dist[con] = 1000 #just arbitrarily large number
-						elif units_df[units_df['location']==k]['type'].values[0] == 'army' and territories_df[territories_df['country']==con]['unit_type'].values[0] in ['army', 'both']:
+						elif units_df.filter(pl.col('location') == k).collect()['type'][0] == 'army' and territories_df.filter(pl.col('country') == con).collect()['unit_type'][0] in ['army', 'both']:
 							#print('army caught')
 							try:
 								con_dist[con] = nx.shortest_path_length(self.G, con, target)
@@ -416,7 +424,7 @@ class MoveResolver:
 					# move to connected territory closest to target
 					#print(con_dist)
 					order = (k, 'move', random.choice([ke for ke, va in con_dist.items() if va == min(con_dist.values())]))
-				# elif territories_df[territories_df['country']==k]['unit_type'].values[0]=='fleet' and not top_choice in territories_df[territories_df['country']==target]['connected_to'].values[0]:
+				# elif territories_df.filter(pl.col('country') == k).collect()['unit_type'][0]=='fleet' and not top_choice in territories_df.filter(pl.col('country') == target).collect()['connected_to'][0]:
 				#     # if part of a convoy, choose convoy
 				#     order = (k, 'convoy', (top_choice, target))
 				else:
@@ -439,25 +447,34 @@ class MoveResolver:
 	def count_support(self):
 	#     print('counting support')
 		begin = time()
-		endpoints = self.submitted_moves_df['end'].value_counts()
-		resolve_moves = self.submitted_moves_df[self.submitted_moves_df['end'].isin(endpoints[endpoints > 1].index.tolist())]
-		resolve_moves['count'] = 0
+		endpoints = self.submitted_moves_df.group_by('end').len().sort('len', descending=True)
+		endpoints_gt1 = endpoints.filter(pl.col('len') > 1).collect()['end'].to_list()
+		resolve_moves = self.submitted_moves_df.filter(pl.col('end').is_in(endpoints_gt1))
+		resolve_moves = resolve_moves.with_columns(pl.lit(0).alias('count'))
 	#     print(resolve_moves)
-		for ind, sup in self.submitted_moves_df['support'].items():
+		for row in self.submitted_moves_df.collect().iter_rows(named=True):
+			sup = row['support']
 			if sup is not None:
 				s, e = sup
-				resolve_moves.loc[(resolve_moves['start']==s)&(resolve_moves['end']==e), 'count'] += 1
+				resolve_moves = resolve_moves.with_columns(
+					pl.when((pl.col('start') == s) & (pl.col('end') == e))
+					.then(pl.col('count') + 1)
+					.otherwise(pl.col('count'))
+					.alias('count')
+				)
 		calc_time_diff(begin, 'count_support')
 		return resolve_moves
 
 	def detect_self_loops(self):
 		begin = time()
-		move_sub = self.submitted_moves_df[self.submitted_moves_df['order']=='move']
-		if move_sub.shape[0] > 0:
-			move_sub['start'] = move_sub['start'].str.split('_').str[0]
-			move_sub['end'] = move_sub['end'].str.split('_').str[0]
+		move_sub = self.submitted_moves_df.filter(pl.col('order') == 'move')
+		if move_sub.collect().height > 0:
+			move_sub = move_sub.with_columns([
+				pl.col('start').str.split('_').list.get(0).alias('start'),
+				pl.col('end').str.split('_').list.get(0).alias('end')
+			])
 			DG = nx.DiGraph()
-			DG.add_edges_from(list(zip(move_sub['start'].tolist(), move_sub['end'].tolist())))
+			DG.add_edges_from(list(zip(move_sub.collect()['start'].to_list(), move_sub.collect()['end'].to_list())))
 			calc_time_diff(begin, 'detect_self_loops')
 			return list(nx.simple_cycles(DG))
 		else:
@@ -473,99 +490,159 @@ class MoveResolver:
 			## don't resolve previous moves of self loop to prevent infinite recursion ##
 			if not (start_coast in self_loop and end_coast in self_loop):#any([start in l and end in l for l in self_loops]):
 				## resolve dependent moves
-				if end_coast in self.submitted_moves_df['start'].str.split('_').str[0].tolist() and self.submitted_moves_df.loc[self.submitted_moves_df['start'].str.split('_').str[0] == end_coast, 'order'].values[0] == 'move':
-					rerun_start, rerun_end, rerun_success = self.submitted_moves_df[self.submitted_moves_df['start'].str.split('_').str[0] == end_coast][['start', 'end', 'success']].iloc[0].tolist()
+				start_split_col = self.submitted_moves_df.with_columns(
+					pl.col('start').str.split('_').list.get(0).alias('start_split')
+				)
+				if end_coast in start_split_col.collect()['start_split'].to_list() and start_split_col.filter(pl.col('start_split') == end_coast).collect()['order'][0] == 'move':
+					row = self.submitted_moves_df.filter(pl.col('start').str.split('_').list.get(0) == end_coast).select(['start', 'end', 'success']).collect().row(0)
+					rerun_start, rerun_end, rerun_success = row
 					self.check_successful_order(rerun_start, rerun_end, rerun_success, self_loops)
 			## check convoy moves ##
-			if end not in self.territories_df.loc[self.territories_df['country'] == start, 'connected_to'].values[0]+[start]:
-				convoying_fleets = self.submitted_moves_df.loc[(self.submitted_moves_df['order'] == 'convoy')&(self.submitted_moves_df['convoy'].str[0]==start)&(self.submitted_moves_df['convoy'].str[1]==end), 'start'].tolist()
+			if end not in self.territories_df.filter(pl.col('country') == start).collect()['connected_to'][0]+[start]:
+				convoying_fleets = self.submitted_moves_df.filter(
+					(pl.col('order') == 'convoy') &
+					(pl.col('convoy').list.get(0) == start) &
+					(pl.col('convoy').list.get(1) == end)
+				).collect()['start'].to_list()
 				for f in convoying_fleets:
-					rerun_start, rerun_end, rerun_success = self.submitted_moves_df[self.submitted_moves_df['start'] == f][['start', 'end', 'success']].iloc[0].tolist()
+					row = self.submitted_moves_df.filter(pl.col('start') == f).select(['start', 'end', 'success']).collect().row(0)
+					rerun_start, rerun_end, rerun_success = row
 					self.check_successful_order(rerun_start, rerun_end, rerun_success, self_loops)
-				convoying_fleets = self.submitted_moves_df[(self.submitted_moves_df['start'].isin(convoying_fleets))&(self.submitted_moves_df['success'])]['start'].tolist()
+				convoying_fleets = self.submitted_moves_df.filter(
+					(pl.col('start').is_in(convoying_fleets)) &
+					(pl.col('success'))
+				).collect()['start'].to_list()
 				G_sub = nx.Graph(self.G.subgraph(convoying_fleets+[start, end]))
 				if G_sub.has_edge(start, end):
 					G_sub.remove_edge(c_1, c_2)
 				if not nx.has_path(G_sub, start, end):
-					self.submitted_moves_df.loc[self.submitted_moves_df['start'] == start, ['success', 'order', 'end', 'count']] = [False, 'hold', start, 0]
+					self.submitted_moves_df = self.submitted_moves_df.with_columns([
+						pl.when(pl.col('start') == start).then(pl.lit(False)).otherwise(pl.col('success')).alias('success'),
+						pl.when(pl.col('start') == start).then(pl.lit('hold')).otherwise(pl.col('order')).alias('order'),
+						pl.when(pl.col('start') == start).then(pl.lit(start)).otherwise(pl.col('end')).alias('end'),
+						pl.when(pl.col('start') == start).then(pl.lit(0)).otherwise(pl.col('count')).alias('count')
+					])
 					self.check_successful_order(start, start, False, self_loops)
 			## check support moves valid ##
-			if self.submitted_moves_df.loc[self.submitted_moves_df['start'] == start, 'order'].values[0] == 'support':
-				support_start, support_end = self.submitted_moves_df.loc[self.submitted_moves_df['start'] == start, 'support'].values[0]
-				support_df = self.submitted_moves_df[(self.submitted_moves_df['start']==support_start)&(self.submitted_moves_df['end']==support_end)]
-				if support_df.shape[0] == 0:
-					self.submitted_moves_df.loc[self.submitted_moves_df['start'] == start, ['success', 'order', 'count']] = [False, 'hold', 0]
+			if self.submitted_moves_df.filter(pl.col('start') == start).collect()['order'][0] == 'support':
+				support_start, support_end = self.submitted_moves_df.filter(pl.col('start') == start).collect()['support'][0]
+				support_df = self.submitted_moves_df.filter((pl.col('start') == support_start) & (pl.col('end') == support_end))
+				if support_df.collect().height == 0:
+					self.submitted_moves_df = self.submitted_moves_df.with_columns([
+						pl.when(pl.col('start') == start).then(pl.lit(False)).otherwise(pl.col('success')).alias('success'),
+						pl.when(pl.col('start') == start).then(pl.lit('hold')).otherwise(pl.col('order')).alias('order'),
+						pl.when(pl.col('start') == start).then(pl.lit(0)).otherwise(pl.col('count')).alias('count')
+					])
 					self.check_successful_order(start, start, False, self_loops)
-				elif support_df.shape[0] > 1:
+				elif support_df.collect().height > 1:
 					raise IndexError('Same move multiple times, {} supporting both moves'.format(start))
 			## Can't dislodge self ##
-			if end_coast in self.units_df['location'].str.split('_').str[0].tolist() and \
-				self.units_df.loc[self.units_df['location'].str.split('_').str[0] == end_coast, 'owner'].values[0] == self.units_df.loc[self.units_df['location'].str.split('_').str[0] == start_coast, 'owner'].values[0] and \
+			units_split_col = self.units_df.with_columns(
+				pl.col('location').str.split('_').list.get(0).alias('location_split')
+			)
+			submitted_split_col = self.submitted_moves_df.with_columns(
+				pl.col('start').str.split('_').list.get(0).alias('start_split')
+			)
+			if end_coast in units_split_col.collect()['location_split'].to_list() and \
+				units_split_col.filter(pl.col('location_split') == end_coast).collect()['owner'][0] == units_split_col.filter(pl.col('location_split') == start_coast).collect()['owner'][0] and \
 				end != start \
-				and not self.submitted_moves_df.loc[self.submitted_moves_df['start'].str.split('_').str[0] == end_coast, 'success'].values[0]:
+				and not submitted_split_col.filter(pl.col('start_split') == end_coast).collect()['success'][0]:
 				try:
-					unique_ends = [e.split('_')[0] for e in self.submitted_moves_df.loc[self.submitted_moves_df['start'].str.split('_').str[0]==end_coast, 'end'].values if e.split('_')[0] not in [start_coast, end_coast]]
-					assert self.submitted_moves_df.loc[self.submitted_moves_df['start'].str.split('_').str[0] == end_coast, 'order'].values[0] != 'move' or \
+					submitted_end_df = self.submitted_moves_df.filter(pl.col('start').str.split('_').list.get(0) == end_coast)
+					unique_ends = [e.split('_')[0] for e in submitted_end_df.collect()['end'].to_list() if e.split('_')[0] not in [start_coast, end_coast]]
+					assert submitted_end_df.collect()['order'][0] != 'move' or \
 							(start_coast in self_loop and end_coast in self_loop and (len(unique_ends) == 0 or any([u in self_loop for u in unique_ends])))
 				except AssertionError as e:
 					print(start_coast)
 					print(end_coast)
-					print(self.submitted_moves_df.loc[self.submitted_moves_df['start'].str.split('_').str[0] == end_coast])
+					print(self.submitted_moves_df.filter(pl.col('start').str.split('_').list.get(0) == end_coast).collect())
 					print(self_loop)
 					print(unique_ends)
 					raise AssertionError(e)
-				self.submitted_moves_df.loc[self.submitted_moves_df['start'] == start, ['success', 'order', 'end', 'count']] = [False, 'hold', start, 0]
+				self.submitted_moves_df = self.submitted_moves_df.with_columns([
+					pl.when(pl.col('start') == start).then(pl.lit(False)).otherwise(pl.col('success')).alias('success'),
+					pl.when(pl.col('start') == start).then(pl.lit('hold')).otherwise(pl.col('order')).alias('order'),
+					pl.when(pl.col('start') == start).then(pl.lit(start)).otherwise(pl.col('end')).alias('end'),
+					pl.when(pl.col('start') == start).then(pl.lit(0)).otherwise(pl.col('count')).alias('count')
+				])
 				self.check_successful_order(start, start, False, self_loops)
 			else:
-				resolve_moves = self.submitted_moves_df[(self.submitted_moves_df['end'].isin([end, end_coast, end_coast+'_sc', end_coast+'_nc', end_coast+'_ec']))|\
-													(self.submitted_moves_df['start'].str.split('_').str[0].isin(self_loop))]
-				rest = self.submitted_moves_df.drop(resolve_moves.index)
-				not_moving = resolve_moves[resolve_moves['order']!='move']
-				if not_moving.shape[0]>0:
-					hold_owner = self.units_df[self.units_df['location']==not_moving['start'].values[0]]['owner'].values[0]
-					m=(resolve_moves['order']=='move')&\
-						(resolve_moves['start'].isin(self.units_df[self.units_df['owner']==hold_owner]['location'].tolist()))
-					resolve_moves.loc[m,'success']=False
-				if resolve_moves.shape[0] > 0 and resolve_moves['count'].value_counts().sort_index(ascending=False).tolist()[0]==1:
-					maximum = resolve_moves['count'].max()
+				resolve_moves = self.submitted_moves_df.filter(
+					(pl.col('end').is_in([end, end_coast, end_coast+'_sc', end_coast+'_nc', end_coast+'_ec'])) |
+					(pl.col('start').str.split('_').list.get(0).is_in(self_loop))
+				)
+				rest = self.submitted_moves_df.join(resolve_moves, on='start', how='anti')
+				not_moving = resolve_moves.filter(pl.col('order') != 'move')
+				if not_moving.collect().height > 0:
+					hold_owner = self.units_df.filter(pl.col('location') == not_moving.collect()['start'][0]).collect()['owner'][0]
+					m_filter = (
+						(pl.col('order') == 'move') &
+						(pl.col('start').is_in(self.units_df.filter(pl.col('owner') == hold_owner).collect()['location'].to_list()))
+					)
+					resolve_moves = resolve_moves.with_columns(
+						pl.when(m_filter).then(pl.lit(False)).otherwise(pl.col('success')).alias('success')
+					)
+				if resolve_moves.collect().height > 0 and resolve_moves.group_by('count').len().sort('count', descending=True).collect()['len'][0] == 1:
+					maximum = resolve_moves.collect()['count'].max()
 					top_count = maximum
 				else:
 					maximum = -1
-					top_count = resolve_moves['count'].max()
-				for ind, row in resolve_moves.iterrows():
+					top_count = resolve_moves.collect()['count'].max()
+				for row in resolve_moves.collect().iter_rows(named=True):
 					if row['success'] is None:
-						if row['count'] == maximum and resolve_moves[(resolve_moves['start']==row['end'])&(resolve_moves['owner']==row['owner'])].shape[0] == 0:
+						if row['count'] == maximum and resolve_moves.filter((pl.col('start') == row['end']) & (pl.col('owner') == row['owner'])).collect().height == 0:
 							# catch edge case with self-loop and supported move into country with same owner ^^
 							success = True
 						elif row['order'] == 'convoy' and row['count'] == top_count:
 							success = True
 						else:
 							success = False
-						resolve_moves.loc[resolve_moves['start'] == row['start'], 'success'] = success
+						resolve_moves = resolve_moves.with_columns(
+							pl.when(pl.col('start') == row['start']).then(pl.lit(success)).otherwise(pl.col('success')).alias('success')
+						)
 					else:
 						success = row['success']
 					if not success:
-						resolve_moves.loc[resolve_moves['start'] == row['start'], 'order'] = 'hold'
-						resolve_moves.loc[resolve_moves['start'] == row['start'], 'end'] = row['start']
-						resolve_moves.loc[resolve_moves['start'] == row['start'], 'count'] = 0
-						self.submitted_moves_df = pd.concat([rest, resolve_moves]).drop_duplicates([c for c in self.submitted_moves_df.columns if c != "metadata"]).sort_index() #don't like hard coding list, think about how to 
+						resolve_moves = resolve_moves.with_columns([
+							pl.when(pl.col('start') == row['start']).then(pl.lit('hold')).otherwise(pl.col('order')).alias('order'),
+							pl.when(pl.col('start') == row['start']).then(pl.lit(row['start'])).otherwise(pl.col('end')).alias('end'),
+							pl.when(pl.col('start') == row['start']).then(pl.lit(0)).otherwise(pl.col('count')).alias('count')
+						])
+						self.submitted_moves_df = pl.concat([rest, resolve_moves]).unique(subset=[c for c in self.submitted_moves_df.collect().columns if c != "metadata"]).sort('start')
 						self.check_successful_order(row['start'], row['start'], success, self_loops)
 						try:
-							resolve_moves.loc[resolve_moves['start'] == row['start']] = self.submitted_moves_df[self.submitted_moves_df['start'] == row['start']].values
+							resolve_moves = resolve_moves.with_columns([
+								pl.when(pl.col('start') == row['start']).then(pl.lit(val)).otherwise(pl.col(col)).alias(col)
+								for col, val in zip(
+									self.submitted_moves_df.filter(pl.col('start') == row['start']).collect().columns,
+									self.submitted_moves_df.filter(pl.col('start') == row['start']).collect().row(0)
+								)
+							])
 						except ValueError as e:
-							resolve_moves.loc[resolve_moves['start'] == row['start']] = self.submitted_moves_df[self.submitted_moves_df['start'] == row['start']].values[0]
-				self.submitted_moves_df = pd.concat([rest, resolve_moves]).drop_duplicates([c for c in self.submitted_moves_df.columns if c != "metadata"]).sort_index()
+							resolve_moves = resolve_moves.with_columns([
+								pl.when(pl.col('start') == row['start']).then(pl.lit(val)).otherwise(pl.col(col)).alias(col)
+								for col, val in zip(
+									self.submitted_moves_df.filter(pl.col('start') == row['start']).collect().columns,
+									self.submitted_moves_df.filter(pl.col('start') == row['start']).collect().row(0)
+								)
+							])
+				self.submitted_moves_df = pl.concat([rest, resolve_moves]).unique(subset=[c for c in self.submitted_moves_df.collect().columns if c != "metadata"]).sort('start')
 		elif not success:
-			resolve_moves = self.submitted_moves_df[self.submitted_moves_df['end'].isin([end, end_coast])]
-			rest = self.submitted_moves_df.drop(resolve_moves.index)
-			resolve_moves_diff_owner = resolve_moves[(resolve_moves['start']==start)|(resolve_moves['owner']!=resolve_moves.loc[resolve_moves['start']==start, 'owner'].values[0])] #remove same owners since can't dislodge self
-			maximum = resolve_moves_diff_owner['count'].max()
-			if resolve_moves_diff_owner.loc[resolve_moves_diff_owner['start'] == start, 'count'].values[0] != maximum:
-				resolve_moves.loc[resolve_moves['start'] == start, 'dislodged'] = True
-				resolve_moves.loc[resolve_moves['start'] == start, 'order'] = 'retreat'
+			resolve_moves = self.submitted_moves_df.filter(pl.col('end').is_in([end, end_coast]))
+			rest = self.submitted_moves_df.join(resolve_moves, on='start', how='anti')
+			owner_at_start = resolve_moves.filter(pl.col('start') == start).collect()['owner'][0]
+			resolve_moves_diff_owner = resolve_moves.filter((pl.col('start') == start) | (pl.col('owner') != owner_at_start)) #remove same owners since can't dislodge self
+			maximum = resolve_moves_diff_owner.collect()['count'].max()
+			if resolve_moves_diff_owner.filter(pl.col('start') == start).collect()['count'][0] != maximum:
+				resolve_moves = resolve_moves.with_columns([
+					pl.when(pl.col('start') == start).then(pl.lit(True)).otherwise(pl.col('dislodged')).alias('dislodged'),
+					pl.when(pl.col('start') == start).then(pl.lit('retreat')).otherwise(pl.col('order')).alias('order')
+				])
 			else:
-				resolve_moves.loc[resolve_moves['start'] == start, 'dislodged'] = False
-			self.submitted_moves_df = pd.concat([rest, resolve_moves]).drop_duplicates([c for c in self.submitted_moves_df.columns if c != "metadata"]).sort_index()
+				resolve_moves = resolve_moves.with_columns(
+					pl.when(pl.col('start') == start).then(pl.lit(False)).otherwise(pl.col('dislodged')).alias('dislodged')
+				)
+			self.submitted_moves_df = pl.concat([rest, resolve_moves]).unique(subset=[c for c in self.submitted_moves_df.collect().columns if c != "metadata"]).sort('start')
 		calc_time_diff(begin, 'check_successful_order')
 		# return submitted_moves_df
 
@@ -596,7 +673,7 @@ class MoveResolver:
 				print(move)
 				print(self.orders_list)
 		calc_time_diff(begin, 'make_submitted_moves_df')
-		return pd.DataFrame(submitted_moves)
+		return pl.DataFrame(submitted_moves).lazy()
 
 	def resolve_submitted_moves(self, units_df, territories_df, orders_list):
 		self.units_df = units_df
@@ -604,23 +681,24 @@ class MoveResolver:
 		self.orders_list = orders_list
 		begin = time()
 		original_orders = self.make_submitted_moves_df()
-		original_orders = original_orders.merge(units_df, how = 'left', left_on = 'start', right_on = 'location').drop('location', axis = 1)
-		if original_orders.shape[0] != units_df.shape[0]:
-			print(original_orders)
-			print(units_df)
+		original_orders = original_orders.join(units_df, left_on='start', right_on='location', how='left').drop('location')
+		if original_orders.collect().height != units_df.collect().height:
+			print(original_orders.collect())
+			print(units_df.collect())
 		self.submitted_moves_df = copy.deepcopy(original_orders)
 		support_count = self.count_support()
-		self.submitted_moves_df = self.submitted_moves_df.merge(support_count[['start', 'count']], on = 'start', how = 'left')# right_on = 'index' .drop('index', axis = 1)
-		self.submitted_moves_df['count'].fillna(0)
-		self.submitted_moves_df['count'] = self.submitted_moves_df['count'].fillna(0)
-		self.submitted_moves_df['success'] = None
-		self.submitted_moves_df['dislodged'] = False
+		self.submitted_moves_df = self.submitted_moves_df.join(support_count.select(['start', 'count']), on='start', how='left')
+		self.submitted_moves_df = self.submitted_moves_df.with_columns(pl.col('count').fill_null(0))
+		self.submitted_moves_df = self.submitted_moves_df.with_columns([
+			pl.lit(None).alias('success'),
+			pl.lit(False).alias('dislodged')
+		])
 		self_loops = self.detect_self_loops()
-		self.submitted_moves_df = self.submitted_moves_df.sort_values('order', ascending = False).reset_index(drop=True) #ensure look at support first
-		for ind in range(self.submitted_moves_df.shape[0]):
-			row = self.submitted_moves_df.loc[ind]
+		self.submitted_moves_df = self.submitted_moves_df.sort('order', descending=True) #ensure look at support first
+		for ind in range(self.submitted_moves_df.collect().height):
+			row = self.submitted_moves_df.collect().row(ind, named=True)
 			if row['success'] is None:
-				start, end, success = row[['start', 'end', 'success']]
+				start, end, success = row['start'], row['end'], row['success']
 				self.check_successful_order(start, end, success, self_loops)
 		calc_time_diff(begin, 'resolve_submitted_moves')
 		return self.submitted_moves_df, original_orders
@@ -628,11 +706,21 @@ class MoveResolver:
 	def update_territories_df(self, units_df, territories_df, season): #this function is not referenced in main move determination engine
 		begin = time()
 		old_territories_df = copy.deepcopy(territories_df)
-		for ind, row in units_df.iterrows():
-			territories_df.loc[territories_df['country'].str.split('_').str[0]==row['location'].split('_')[0], 'controlled_by'] = row['owner']
+		for row in units_df.collect().iter_rows(named=True):
+			territories_df = territories_df.with_columns(
+				pl.when(pl.col('country').str.split('_').list.get(0) == row['location'].split('_')[0])
+				.then(pl.lit(row['owner']))
+				.otherwise(pl.col('controlled_by'))
+				.alias('controlled_by')
+			)
 		if season == 'fall':
-			for r in units_df.itertuples(index=None, name=None):
-				territories_df.loc[territories_df['country']==r[0], 'sc_control'] = r[2]
+			for r in units_df.collect().iter_rows():
+				territories_df = territories_df.with_columns(
+					pl.when(pl.col('country') == r[0])
+					.then(pl.lit(r[2]))
+					.otherwise(pl.col('sc_control'))
+					.alias('sc_control')
+				)
 		calc_time_diff(begin, 'update_territories_df')
 		return old_territories_df, territories_df
 	
@@ -649,7 +737,12 @@ class MoveResolver:
 		# DEPRICATED?
 	def cut_support(self, df):
 		begin = time()
-		df_sub = df.merge(df[df['order'] == 'move'], left_on = 'start', right_on = 'end', how = 'left')
-		df.loc[(~df_sub['start_y'].isna())&(df['order']=='support'), 'order'] = 'hold'
+		df_sub = df.join(df.filter(pl.col('order') == 'move'), left_on='start', right_on='end', how='left', suffix='_y')
+		df = df.with_columns(
+			pl.when((~pl.col('start_y').is_null()) & (pl.col('order') == 'support'))
+			.then(pl.lit('hold'))
+			.otherwise(pl.col('order'))
+			.alias('order')
+		)
 		calc_time_diff(begin, 'cut_support')
 		return df
